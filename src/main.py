@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Escáner Diario (1D) para Binance Spot — Estrategia Ganadora (Breakout 20d + Trailing 3.0x ATR)
-Versión concurrente con ThreadPoolExecutor y pool de conexiones HTTP.
+Versión concurrente con ThreadPoolExecutor, pool de conexiones HTTP, cálculo exacto de
+casillas Binance Stop-Limit (Stop y Precio Límite -0.3%) y bloque listo para copiar.
 
 Reglas exactas validadas en el backtest:
   1. Filtro Maestro de Régimen: BTCUSDT debe haber cerrado por encima de su EMA 200 (1D).
@@ -26,10 +27,11 @@ from urllib3.util.retry import Retry
 # ==========================================
 # CONFIGURACIÓN DE TU CUENTA Y CONCURRENCIA
 # ==========================================
-BALANCE_USDT = 70.0             # Actualiza este valor según tu bitácora
+BALANCE_USDT = 70.0             # Actualiza este valor según tu saldo disponible en Spot
 RISK_PCT = 0.02                 # 2% de riesgo por operación (1R)
 INIT_ATR_MULT = 2.5             # Stop Loss inicial = 2.5 * ATR(14)
 TRAIL_ATR_MULT = 3.0            # Trailing Stop = Máximo - 3.0 * ATR(14)
+LIMIT_SLIPPAGE_PCT = 0.003      # 0.3% de margen entre casilla 'Stop' y casilla 'Precio' en Binance
 MIN_VOL_24H_USDT = 5_000_000    # Volumen mínimo en 24h ($5M USDT)
 MAX_PAIRS_TO_SCAN = 80          # Top N pares líquidos a evaluar
 MAX_WORKERS = 8                 # Hilos simultáneos para descarga paralela
@@ -40,15 +42,9 @@ MIN_ATR_PCT = 0.02              # Volatilidad mínima diaria (2.0% del precio)
 RADAR_MAX_DIST_PCT = 0.08       # Distancia máxima (8%) al techo de 20d para el radar
 MIN_ORDER_USDT = 10.0           # Mínimo nocional exigido por Binance Spot
 
-# (Opcional) Si tienes una operación abierta, rellena este diccionario para calcular
-# automáticamente tu nuevo Trailing Stop (3.0x ATR) tras el cierre diario. Déjalo en None si estás en USDT.
-# Ejemplo:
-# OPEN_POSITION = {
-#     "symbol": "SOLUSDT",
-#     "entry_price": 145.50,
-#     "highest_high": 162.80,
-#     "current_stop": 134.20,
-# }
+# (Opcional) Si tienes una operación abierta, pega aquí el bloque que te imprime el script
+# para calcular cada noche (tras las 8:00 PM VET) si debes subir tu Trailing Stop (3.0x ATR).
+# Déjalo en None cuando estés 100% en USDT.
 OPEN_POSITION = None
 
 BASE_URL = "https://api.binance.com"
@@ -179,7 +175,7 @@ def fetch_and_analyze_symbol(
 
 
 def manage_open_position(market_dfs: dict[str, pd.DataFrame], session: requests.Session):
-    """Calcula la actualización del Trailing Stop (3.0x ATR) si hay una posición abierta."""
+    """Calcula la actualización del Trailing Stop (3.0x ATR) y las casillas exactas de Binance."""
     if not OPEN_POSITION:
         return
 
@@ -202,6 +198,7 @@ def manage_open_position(market_dfs: dict[str, pd.DataFrame], session: requests.
     new_highest = max(prev_high, closed["high"], live["high"])
     suggested_stop = new_highest - (TRAIL_ATR_MULT * closed["atr_14"])
     final_stop = max(curr_stop, suggested_stop)
+    limit_price = final_stop * (1.0 - LIMIT_SLIPPAGE_PCT)
     pnl_pct = ((live["close"] - entry) / entry) * 100
 
     print("\n" + "=" * 96)
@@ -209,9 +206,15 @@ def manage_open_position(market_dfs: dict[str, pd.DataFrame], session: requests.
     print(f"  Entrada: {entry:.6g} | Precio actual: {live['close']:.6g} ({pnl_pct:+.2f}%)")
     print(f"  Máximo alcanzado: {new_highest:.6g} | ATR(14) cierre ({closed['date']}): {closed['atr_14']:.6g}")
     if final_stop > curr_stop:
-        print(f"  -> SUBIR STOP LOSS EN BINANCE DE {curr_stop:.6g} A: {final_stop:.6g}")
+        print("  -> ACCIÓN: CANCELAR Stop-Limit anterior en Binance y crear uno nuevo con:")
+        print(f"     * Casilla 'Stop'   : {final_stop:.6g}")
+        print(f"     * Casilla 'Precio' : {limit_price:.6g}  (Límite -0.3% para asegurar ejecución)")
+        print(f"     * Casilla 'Monto'  : 100% de tus {sym.replace('USDT', '')}")
+        print("\n  -> Actualiza OPEN_POSITION en main2.py con este bloque:")
+        print(f'     OPEN_POSITION = {{"symbol": "{sym}", "entry_price": {entry:.6g}, "highest_high": {new_highest:.6g}, "current_stop": {final_stop:.6g}}}')
     else:
-        print(f"  -> MANTENER STOP LOSS ACTUAL EN: {curr_stop:.6g} (el nuevo cálculo {suggested_stop:.6g} no lo supera)")
+        print(f"  -> ACCIÓN: MANTENER tu Stop-Limit actual (Stop: {curr_stop:.6g} | Precio: {curr_stop * (1.0 - LIMIT_SLIPPAGE_PCT):.6g}).")
+        print(f"     (El nuevo cálculo {suggested_stop:.6g} no supera tu stop vigente).")
     print("=" * 96)
 
 
@@ -289,10 +292,8 @@ def scan_market():
                 atr = closed["atr_14"]
                 init_stop_dist = INIT_ATR_MULT * atr
                 init_stop = entry - init_stop_dist
+                init_limit = init_stop * (1.0 - LIMIT_SLIPPAGE_PCT)
                 stop_pct = init_stop_dist / entry
-
-                # Referencia del Trailing Stop inicial tras entrar
-                trail_ref = max(entry, live["high"]) - (TRAIL_ATR_MULT * atr)
 
                 pos_size_usdt = risk_usdt / stop_pct
                 viable_binance = pos_size_usdt >= MIN_ORDER_USDT
@@ -303,13 +304,12 @@ def scan_market():
                 signals.append({
                     "Par": sym,
                     "Vela_Cierre": closed["date"],
-                    "Vol_24h_M": round(item["vol_24h"] / 1e6, 1),
                     "ADX_14": round(closed["adx_14"], 1),
                     "Techo_20d": round(donchian_high, 6),
                     "Entrada_Est": round(entry, 6),
-                    "Stop_Init_2.5x": round(init_stop, 6),
+                    "Stop_Init": round(init_stop, 6),
+                    "Precio_Lim": round(init_limit, 6),
                     "SL_%": round(stop_pct * 100, 2),
-                    "Trail_Ref_3.0x": round(trail_ref, 6),
                     "Pos_USDT": round(pos_size_usdt, 2),
                     "Qty": round(qty, 5),
                     "Min_$10": "OK" if viable_binance else "< $10 (Saltar)",
@@ -317,10 +317,7 @@ def scan_market():
                 continue
 
             # B. RADAR DE RUPTURA CERCANA (Próximos 1-3 días)
-            # Distancia porcentual que falta desde el cierre de ayer hasta el máximo de 20 días
             dist_to_breakout = (donchian_high - closed["close"]) / closed["close"]
-
-            # Techo actual de 20 velas cerradas (incluyendo la vela cerrada ayer) para ver presión intradía
             current_20d_high = df.iloc[-21:-1]["high"].max()
             testing_live = live["close"] >= current_20d_high
 
@@ -403,7 +400,7 @@ def scan_market():
         if OPEN_POSITION is not None:
             print(f"   -> YA TIENES 1 POSICIÓN ABIERTA ({OPEN_POSITION['symbol']}).")
             print("   -> Por regla de correlación (máx. 1 posición), NO abrir nuevas compras hoy.")
-            print("   -> Actualiza tu orden Stop Loss en Binance si el bloque superior indica subirlo.")
+            print("   -> Actualiza tu orden Stop-Limit en Binance solo si el bloque superior indica subirlo.")
         elif not btc_bullish:
             print("   -> PERMANECER 100% EN LIQUIDEZ (USDT/USDC en Simple Earn Flexible).")
             print("   -> BTCUSDT cotiza por debajo de su EMA 200: prohibido abrir largos en Spot.")
@@ -412,9 +409,13 @@ def scan_market():
             if valid_orders:
                 best = max(valid_orders, key=lambda x: x["ADX_14"])
                 print(f"   -> SEÑAL ACTIVA EN: {best['Par']} (ADX {best['ADX_14']}).")
-                print(f"   -> Verifica el gráfico 1D en TradingView y compra ${best['Pos_USDT']:.2f} USDT ({best['Qty']} monedas).")
-                print(f"   -> Coloca inmediatamente tu Stop Loss inicial (2.5x ATR) en: {best['Stop_Init_2.5x']} (-{best['SL_%']}%).")
-                print(f"   -> Sin Take Profit fijo: gestiona la salida subiendo el Trailing Stop (3.0x ATR) cada noche.")
+                print(f"   -> PASO 1 (Comprar): Compra ${best['Pos_USDT']:.2f} USDT ({best['Qty']} monedas) en Spot.")
+                print("   -> PASO 2 (Proteger): Ve a Vender -> Stop Limit y rellena:")
+                print(f"      * Stop   : {best['Stop_Init']}")
+                print(f"      * Precio : {best['Precio_Lim']}")
+                print("      * Monto  : 100%")
+                print("   -> PASO 3 (Registrar): Pega esto en main2.py (cambiando entry_price y highest_high por tu precio real de compra):")
+                print(f'      OPEN_POSITION = {{"symbol": "{best["Par"]}", "entry_price": {best["Entrada_Est"]}, "highest_high": {best["Entrada_Est"]}, "current_stop": {best["Stop_Init"]}}}')
             else:
                 print("   -> Hay ruptura detectada, pero la volatilidad (ATR) exige una orden menor a $10 USDT")
                 print("      para respetar el 2% de riesgo. Omitir entrada por mínimo nocional de Binance.")
